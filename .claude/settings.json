@@ -1,0 +1,11 @@
+{
+  "extraKnownMarketplaces": {
+    "manta-agent-plugins": {
+      "source": { "source": "directory", "path": "./config/agent-plugins" }
+    }
+  },
+  "enabledPlugins": {
+    "manta-typescript@manta-agent-plugins": true,
+    "typescript-lsp@claude-plugins-official": false
+  }
+}

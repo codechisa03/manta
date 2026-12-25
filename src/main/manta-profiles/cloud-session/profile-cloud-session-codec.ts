@@ -1,0 +1,188 @@
+import { agentCliPolicyModeSchema } from '../../../shared/manta-profiles/manta-cloud-team-policy-schema'
+import { getSecretStore, type SecretStore } from '../../../shared/secure-storage/secret-store'
+import { englishTranslate } from '../../../shared/i18n/english-translate'
+import { getRuntimeDesktopSurface } from '../../runtime/construction/runtime-desktop-surface'
+import { allowsPlaintextMantaCloudSession } from '../cloud-auth/profile-cloud-auth-config'
+import type { MantaCloudSession, MantaCloudSessionReadResult } from './profile-cloud-session-store'
+import type { MantaCloudOrgSummary } from '../../../shared/manta-profiles/manta-profiles'
+import { isPlainRecord } from '../../../shared/validation/plain-record'
+
+// mantad's host-key seal gets its own tag so a data folder shared with a desktop fails clearly, not as a decrypt error.
+type SealedSessionFormat = 'electron-safe-storage-v1' | 'mantad-host-key-v1'
+
+export function sealedSessionFormat(secrets: SecretStore): SealedSessionFormat {
+  return secrets.describeSealing?.().kind === 'host-key'
+    ? 'mantad-host-key-v1'
+    : 'electron-safe-storage-v1'
+}
+
+export type PersistedEncryptedSession = {
+  version: 1
+  format: SealedSessionFormat
+  savedAt: number
+  ciphertext: string
+}
+
+export type PersistedPlaintextSession = {
+  version: 1
+  format: 'dev-plaintext-v1'
+  savedAt: number
+  session: MantaCloudSession
+}
+
+function isMantaCloudSession(value: unknown): value is MantaCloudSession {
+  if (
+    !isPlainRecord(value) ||
+    !isPlainRecord(value.capabilities) ||
+    !isPlainRecord(value.capabilities.flags)
+  ) {
+    return false
+  }
+  if (value.organizations !== undefined && !isMantaCloudOrganizations(value.organizations)) {
+    return false
+  }
+  if (
+    value.identity !== undefined &&
+    !(
+      isPlainRecord(value.identity) &&
+      typeof value.identity.userId === 'string' &&
+      typeof value.identity.cloudProfileId === 'string'
+    )
+  ) {
+    return false
+  }
+  const caps = value.capabilities
+  if (
+    typeof caps.receivedAt !== 'number' ||
+    !Number.isFinite(caps.receivedAt) ||
+    caps.receivedAt <= 0
+  ) {
+    delete caps.receivedAt
+  }
+  if (
+    caps.refreshedAtSource !== 'server' ||
+    !caps.receivedAt ||
+    typeof caps.refreshedAt !== 'number' ||
+    caps.refreshedAt <= 0
+  ) {
+    caps.refreshedAtSource = 'fallback'
+  }
+  if (isPlainRecord(caps.teamPolicy) && 'agentCliUpdateMode' in caps.teamPolicy) {
+    caps.teamPolicy.agentCliUpdateMode = agentCliPolicyModeSchema.parse(
+      caps.teamPolicy.agentCliUpdateMode
+    )
+  }
+  return (
+    typeof value.accessToken === 'string' &&
+    value.accessToken.length > 0 &&
+    typeof value.refreshToken === 'string' &&
+    value.refreshToken.length > 0 &&
+    typeof value.expiresAt === 'number' &&
+    Number.isFinite(value.expiresAt) &&
+    typeof value.capabilities.refreshedAt === 'number' &&
+    Number.isFinite(value.capabilities.refreshedAt)
+  )
+}
+
+function isMantaCloudOrganizations(value: unknown): value is MantaCloudOrgSummary[] {
+  if (!Array.isArray(value)) {
+    return false
+  }
+  return value.every((organization) => {
+    if (!isPlainRecord(organization)) {
+      return false
+    }
+    return (
+      typeof organization.orgId === 'string' &&
+      organization.orgId.length > 0 &&
+      typeof organization.name === 'string' &&
+      organization.name.length > 0 &&
+      (organization.role === undefined || typeof organization.role === 'string')
+    )
+  })
+}
+
+export function decodeStoredMantaCloudSession(contents: string): MantaCloudSessionReadResult {
+  const translate = getRuntimeDesktopSurface().translateNotification ?? englishTranslate
+  const parsed: unknown = JSON.parse(contents)
+  if (!isPlainRecord(parsed) || parsed.version !== 1) {
+    return {
+      status: 'decrypt-failed',
+      persistence: 'none',
+      error: translate(
+        'mantaProfiles.session.errors.unsupportedFormat',
+        'Unsupported session format.'
+      )
+    }
+  }
+  if (parsed.format === 'electron-safe-storage-v1' || parsed.format === 'mantad-host-key-v1') {
+    const secrets = getSecretStore()
+    if (parsed.format !== sealedSessionFormat(secrets)) {
+      return {
+        status: 'decrypt-failed',
+        persistence: 'none',
+        error:
+          parsed.format === 'mantad-host-key-v1'
+            ? translate(
+                'mantaProfiles.session.errors.savedByHeadlessServer',
+                "This Manta account sign-in was saved by Manta's headless server. Sign in again here."
+              )
+            : translate(
+                'mantaProfiles.session.errors.savedByDesktopApp',
+                'This Manta account sign-in was saved by the Manta app. Sign in again on this server.'
+              )
+      }
+    }
+    if (!secrets.isEncryptionAvailable()) {
+      return {
+        status: 'decrypt-failed',
+        persistence: 'none',
+        error: translate(
+          'mantaProfiles.session.errors.osEncryptionUnavailable',
+          'OS-backed encryption is unavailable.'
+        )
+      }
+    }
+    if (typeof parsed.ciphertext !== 'string') {
+      return {
+        status: 'decrypt-failed',
+        persistence: 'none',
+        error: translate(
+          'mantaProfiles.session.errors.invalidSavedSession',
+          'Invalid saved session.'
+        )
+      }
+    }
+    const decrypted = secrets.decryptString(Buffer.from(parsed.ciphertext, 'base64'))
+    const session: unknown = JSON.parse(decrypted)
+    if (!isMantaCloudSession(session)) {
+      return {
+        status: 'decrypt-failed',
+        persistence: 'none',
+        error: translate(
+          'mantaProfiles.session.errors.invalidSavedSession',
+          'Invalid saved session.'
+        )
+      }
+    }
+    return { status: 'found', session, persistence: 'encrypted' }
+  }
+  if (parsed.format === 'dev-plaintext-v1' && allowsPlaintextMantaCloudSession()) {
+    if (!isMantaCloudSession(parsed.session)) {
+      return {
+        status: 'decrypt-failed',
+        persistence: 'none',
+        error: translate(
+          'mantaProfiles.session.errors.invalidSavedSession',
+          'Invalid saved session.'
+        )
+      }
+    }
+    return { status: 'found', session: parsed.session, persistence: 'dev-plaintext' }
+  }
+  return {
+    status: 'decrypt-failed',
+    persistence: 'none',
+    error: translate('mantaProfiles.session.errors.unsafeFormat', 'Unsafe session format.')
+  }
+}

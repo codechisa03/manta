@@ -1,0 +1,12 @@
+{
+  "name": "manta-agent-plugins",
+  "owner": { "name": "Manta" },
+  "description": "Repository-local plugins for coding agents working in Manta",
+  "plugins": [
+    {
+      "name": "manta-typescript",
+      "source": "./manta-typescript",
+      "description": "TypeScript 7 diagnostics and code navigation from the repo's own compiler"
+    }
+  ]
+}

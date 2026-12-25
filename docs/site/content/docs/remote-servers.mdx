@@ -1,0 +1,404 @@
+---
+title: Remote Manta Servers
+description: Run Manta on a desktop or headless server with manta serve, connect over Tailscale, manage paired devices, and keep agent sessions alive.
+---
+
+import { Callout, ImagePlaceholder } from '@/components/docs/prose'
+
+A Remote Manta Server lets one computer do the work while another computer provides the UI. The server keeps the projects, worktrees, terminals, tabs, provider accounts, and agent sessions. Your laptop connects to that running Manta instance.
+
+The easiest setup is the Manta desktop app on both computers, connected through [Tailscale](https://tailscale.com/). You do not need to run `manta serve` for this path.
+
+<Callout title="Beta">
+  Remote Manta Servers are beta. Keep the server and client on a private network path you control,
+  such as the same Tailscale tailnet or LAN.
+</Callout>
+
+## What runs where
+
+```text
+Client computer · Manta client
+  Shows the UI and sends your input
+                 │
+                 │ private network route
+                 ▼
+Server computer · Manta server
+  Stores repos and worktrees
+  Runs terminals and agents
+```
+
+Install and authenticate Codex, Claude Code, OpenCode, `git`, and any provider CLIs on the **server computer**. A login on your laptop does not automatically carry over to the server.
+
+On a headless `manta serve` host, register managed Claude/Codex accounts from the server shell (the remote client disables **Add account**):
+
+```bash
+manta account add --agent claude
+manta account add --agent codex
+manta account list
+```
+
+Install or refresh agent skills without a Settings UI:
+
+```bash
+manta skills install --skill manta-cli --skill orchestration
+manta skills update --all
+```
+
+Bots that run on the server reach Slack, GitHub, Linear and webhooks through the server's own sign-in to Manta Cloud, which a sign-in on your laptop does not carry over to. Sign the server in from its shell, where `manta auth login` prints a link and a code to approve in any browser, or from the bot's Connectors tab in the desktop app, where the button reads **Sign in on** and the server's name:
+
+```bash
+manta auth login
+manta auth status
+```
+
+## Recommended: desktop app + Tailscale
+
+You need:
+
+- Manta installed and updated on both computers
+- Tailscale installed on both computers
+- Both computers signed in to the same tailnet
+- The server computer awake, online, and running Manta
+
+Tailscale gives the server a private address that usually starts with `100.`. Manta puts that address first in its connection-address picker.
+
+### 1. Create an access link on the server
+
+On the computer that should keep the sessions running:
+
+1. Open the Manta desktop app.
+1. Open **Settings → Remote Manta Servers**.
+1. Under **This computer**, click **Share** beside **Share this computer**. Once links exist, the button reads **Manage**.
+1. Under **Who will open the link**, choose **Another device**.
+1. For **Address**, select the Tailscale address. It usually looks like `100.x.y.z`.
+1. Click **Create link**.
+1. Copy the **Access link**.
+
+If the Tailscale address is missing, confirm Tailscale is connected and click the refresh button beside **Address**.
+
+<ImagePlaceholder
+  src="/docs/remote-server-share-desktop.png"
+  caption="Share an Manta desktop runtime with another client over a private network."
+/>
+
+<Callout title="Keep the access link private">
+  The pairing URL grants access to this Manta runtime. Treat it like a password and send it only to
+  the client you intend to pair.
+</Callout>
+
+### 2. Add the server on your laptop
+
+On the computer you want to use as the client:
+
+1. Open **Settings → Remote Manta Servers**.
+1. Click **Add server**.
+1. Paste the access link from the server into **Access link**.
+1. Optionally enter a recognizable **Name**, such as `Remote Server`.
+1. Click **Add server**.
+1. If the saved server shows **Disconnected**, click **Connect**.
+
+You can also add it from the sidebar: in the add-project menu, open the project host picker and choose **Add remote host… → Add remote server**. That dialog requires a **Name in Manta**. Paste the same link into **Access link** and click **Save**.
+
+<ImagePlaceholder
+  src="/docs/remote-server-add-client.png"
+  caption="On the client: name the server, paste its access link, and add it. The pairing code is redacted in this example."
+/>
+
+Adding a server saves it without forcing every new project onto it. Change **New projects open on** in **Settings → Remote Manta Servers** only when you want server-routed projects, terminals, provider checks, and browser or mobile handoff to use that server by default.
+
+## Use the remote server
+
+Once the server shows **Connected**, select it or one of its projects and use Manta normally. Terminals, agent processes, files, worktrees, and session state live on the server computer.
+
+When several paired clients share that server, the sidebar filter can offer **Hide other-client workspaces** so this device only lists workspaces it created. See [Worktrees → Sidebar layout](/docs/model/worktrees#sidebar-layout).
+
+That means:
+
+- agents keep running when the client laptop sleeps or disconnects;
+- the server needs the repository, tools, and credentials used by those agents;
+- the server must stay awake and connected to the tailnet;
+- reconnecting the client or reopening Manta returns you to the server-owned workspace, tab, and visible-pane state without duplicating paired tabs; paired-server tabs persist across desktop restarts, while tabs you closed stay closed;
+- a paired terminal accepts input again after the host app relaunches, remote browser tabs come back after a network drop, and the phone keeps its terminals after `manta serve` restarts;
+- creating a workspace on a remote host does not pull other connected desktops to it;
+- projects you delete on the server disappear from every paired client's sidebar (no permanent ghost rows).
+
+## Access and security
+
+Manta creates a separate, revocable token for each paired client. On the server, open **Settings → Remote Manta Servers → Share this computer** to see them under **Active links**.
+
+- Click **Revoke** beside a link to revoke it. Active clients using that link are disconnected immediately.
+- Creating another link replaces the previous **unused** link. Clients that already paired keep their own grants until you revoke them.
+- Keep Tailscale ACLs or grants as narrow as your setup allows.
+- Do not forward the Manta port directly to the public internet. Prefer Tailscale, WireGuard, a trusted LAN, SSH forwarding, or an authenticated tunnel.
+- Do not select `127.0.0.1` for another computer. That address only works on the server itself.
+
+## Alternative: `manta serve`
+
+Use `manta serve` when the host should run without the desktop window—for example, a headless Linux server or a service-managed VM. For a MacBook or desktop you can leave signed in, the in-app setup above is simpler.
+
+Install Manta and its bundled CLI on the server, then run:
+
+<Callout title="On Linux, start it with manta-ide serve">
+  The Linux CLI is named `manta-ide`, because GNOME Manta's screen reader already owns
+  `/usr/bin/manta`. A packaged `manta serve` does write a bare `manta` into `~/.local/bin`, but only
+  while it is starting, so that shim can never be the command that starts the server. Read `manta
+  serve` as `manta-ide serve` throughout this page when the host is Linux. See [Install →
+  Linux](/docs/install#linux).
+</Callout>
+
+```bash
+manta serve --pairing-address <server-tailscale-ip-or-hostname>
+# Linux
+manta-ide serve --pairing-address <server-tailscale-ip-or-hostname>
+```
+
+Use `--bind <literal-ip>` to choose the interface that accepts runtime connections. For a
+server reached through an SSH tunnel or reverse proxy, bind locally; use a Tailscale or LAN IP
+when the client should connect directly. `--pairing-address` still controls only the address
+embedded in pairing links. `--mobile-pairing` needs all interfaces, so use it without `--bind` or with
+`--bind 0.0.0.0`.
+
+```bash
+manta-ide serve --bind 127.0.0.1 --pairing-address 127.0.0.1
+```
+
+For example:
+
+```bash
+manta serve --pairing-address 100.64.1.20
+# Linux
+manta-ide serve --pairing-address 100.64.1.20
+```
+
+The command:
+
+- starts the Manta runtime without opening the desktop window;
+- on macOS, stays out of the Dock and the Cmd-Tab switcher until you open a desktop window from it;
+- runs in the foreground until you press `Ctrl-C`;
+- prints the bound endpoint and a runtime pairing URL;
+- uses `--pairing-address` only for the address clients should dial.
+
+Paste the printed pairing URL into **Settings → Remote Manta Servers → Add server** on the client.
+
+`manta serve` accepts clients from localhost, LAN and Tailscale addresses, including addresses on one of the server's own network prefixes (for example a same-network global IPv6 address). It refuses other public internet addresses unless:
+
+- you pass `--allow-public`;
+- `--pairing-address` is a hostname or a public IP;
+- a paired client has already connected from a public address; or
+- clients paired before this check was added are still paired.
+
+The startup log says which rule applies, and the first refused public address each hour is logged. Pass `--refuse-public` to refuse public addresses in every case, for example on a server whose older pairings would otherwise keep them accepted.
+
+Add `--port 6768` when a firewall, tunnel, or service definition requires a fixed port:
+
+```bash
+manta serve --port 6768 --pairing-address 100.64.1.20
+# Linux
+manta-ide serve --port 6768 --pairing-address 100.64.1.20
+```
+
+Use only one host mode at a time. If the Manta desktop app is already sharing that computer, do not start a second `manta serve` process for the same setup.
+
+`manta serve` runs on Manta's own Node server (mantad) by default. If mantad can't serve on this computer, it uses the desktop app's server instead and prints one line saying why. On a packaged macOS app it uses the desktop app's server, so paired clients can still update it, unless you set `MANTA_SERVE_RUNTIME=mantad` (see [A Mac reached only over SSH](#a-mac-reached-only-over-ssh)). To always use the desktop app's server, set `MANTA_SERVE_RUNTIME=electron`.
+
+### Install only the server on Linux
+
+Each release also publishes the server alone for Linux x64 and arm64: mantad, the Node runtime it runs on, and the `manta-ide` CLI. It needs no desktop packages (GTK, X11, Xvfb), so it suits your own headless Linux servers, VMs and containers. It is about 60 MB to download, against 190 MB for the `.deb`. Download it, check it, and unpack it:
+
+```bash
+arch=$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')
+base=https://github.com/stablyai/manta/releases/latest/download
+curl -fsSLO "$base/manta-server-linux-$arch.tar.gz" -O "$base/manta-server-sha256sums.txt"
+sha256sum --check --ignore-missing manta-server-sha256sums.txt
+sudo mkdir -p /opt/manta-server
+sudo tar -xzf "manta-server-linux-$arch.tar.gz" -C /opt/manta-server --strip-components=1
+/opt/manta-server/bin/manta-ide serve --pairing-address <server-tailscale-ip-or-hostname>
+```
+
+To pin a release, replace `latest/download` with `download/v<version>`, and keep that release's checksum in your script rather than downloading it next to the archive. The server needs glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8 and later).
+
+`manta-ide serve` takes the same flags as above, including `--supervise` under a service manager and `--recipe-json`. Paired desktops (and phones connected through a paired desktop) can update a Linux x64 server installed from the Node server tarball, the AppImage or a `.deb`/`.rpm` package and run with `--supervise` (for example via `manta-ide serve service install`) when its data directory is writable; servers without `--supervise`, Bun packages and arm64 installs still update by hand. Servers on an older build need one manual upgrade first: stop the server, replace `/opt/manta-server` (or upgrade the package or AppImage) with a newer release, and start it again, after which paired clients can update it. After a remote update, the server runs from a copy under its data directory rather than `/opt/manta-server` or the package; replacing either later with a newer release boots that newer release and keeps remote updates working, while an older or equal one is ignored (logged at startup), provided it is a release that can update remotely. A package server keeps using the installed package for browser panes and dictation. If a new version fails its startup check, the server goes back to the previous version on its own; if an updated server later crashes repeatedly (6 failures in 15 minutes), the supervisor stops restarting it and it stays stopped until someone logs in to that machine and starts it (for example with `manta-ide serve service install`, or `manta-ide serve --supervise --force` outside a service). For `manta-ide serve service install`, pass `--command /opt/manta-server/bin/manta-ide` or put `/opt/manta-server/bin` on `PATH`. A server-only install has no browser panes, dictation or paired web client, because those come with the desktop app.
+
+### `manta serve` as a service
+
+To keep the server running under a service manager, `manta serve` supervises itself and can install its own per-user service:
+
+```bash
+manta serve service install --port 6768
+manta serve service status
+manta serve service uninstall
+```
+
+`install` writes a LaunchAgent on macOS or a systemd user unit on Linux that runs `manta serve --supervise --no-pairing` for this profile. The supervisor restarts the server with growing delays instead of looping on repeated failures, and waits while an update replaces the app. The service never prints a pairing link to its log — create pairings with [`manta pair`](#pair-without-restarting-the-server) or from the desktop app, or run `manta serve` in a terminal while the service is stopped. On Linux the service stops at logout unless lingering is on (`loginctl enable-linger`), which `install` reports. `status` says whether it is running, and `uninstall` stops it and removes the unit while leaving the terminal daemon and its sessions running. These service commands are not available on Windows yet.
+
+Use `manta serve --supervise` directly when another service manager or a container already restarts the process.
+
+### Limit terminal memory on a Linux server
+
+By default, nothing caps how much memory a terminal's processes use, so one runaway job can push the whole server into the kernel's out-of-memory killer. On Linux you can cap each terminal by setting these variables in the environment that starts `manta serve` (or in its service unit):
+
+```bash
+export MANTA_TERMINAL_MEMORY_MAX=16G      # memory per terminal, 256M or more
+export MANTA_TERMINAL_MEMORY_SWAP_MAX=0   # swap per terminal; 0 means no swap
+manta-ide serve --pairing-address 100.64.1.20
+```
+
+- Each terminal already runs in its own systemd user scope. The limits become that scope's `MemoryMax` and `MemorySwapMax`.
+- When a terminal goes over its limit, the kernel kills its largest process. Typically that is the job, and the shell keeps running. The server and every other terminal keep running.
+- The limits are off by default because Manta can't know what a sensible limit is for your workloads.
+- They need systemd with cgroup v2 and a user manager that outlives logout (`loginctl enable-linger <user>`). If the host can't enforce a limit, Manta skips it, logs `terminal-memory-limits` in the terminal host log, and starts terminals without it.
+- Manta reads them only when its terminal host process starts. That process keeps running when `manta serve` restarts, so terminals keep their old limits until it restarts too, for example after the server reboots.
+- They have no effect on macOS or Windows.
+
+### Use the GPU on a Linux server
+
+On Linux, `manta serve` turns off hardware acceleration by default, because most headless hosts have no GPU and a failing GPU process can stop the server from starting. Browser panes then render in software. If the host gives the Manta process a GPU (for example a render node such as `/dev/dri/renderD128`), set `MANTA_SERVE_GPU=1` in the environment that starts `manta serve` (or in its service unit) to keep hardware acceleration on:
+
+```bash
+export MANTA_SERVE_GPU=1
+manta-ide serve --pairing-address 100.64.1.20
+```
+
+This only stops Manta from turning the GPU off. Chromium may still render in software on Manta's own Xvfb, which has no GPU of its own; open `chrome://gpu` in a browser pane to check, and point `DISPLAY` at a GPU-backed X server if it reports software rendering. If you installed the server with `manta serve service install`, add the variable to the service unit yourself. If the server stops starting or browser panes crash with it set, unset it to go back to software rendering.
+
+### Copies of a machine image
+
+Copies of a machine image share the server identity: the pairing key, the paired devices, and the installation id. Revoking a device on one copy leaves it working on the others, and the desktop app treats all copies as one server. Set `MANTA_INSTANCE_ID` per instance (for example the cloud-init instance id) in the environment that starts `manta serve`, or run `manta serve reset-identity` on each copy.
+
+- With `MANTA_INSTANCE_ID` set, Manta records the value with the server identity. If a later start sees a different value, Manta creates a new identity and removes all paired devices on that copy, so clients pair with it again.
+- The first value Manta sees on an existing server is only recorded, so setting the variable later keeps existing pairings. Use a value that stays the same across restarts of one instance; a value that changes on every boot forces a new pairing each time.
+- When `MANTA_INSTANCE_ID` is not set, Manta never changes the identity on its own.
+- If Manta cannot write the new identity (for example on a full or read-only disk), it keeps serving the current one unchanged, logs an error, and tries again on the next start.
+- `manta serve reset-identity` does the same reset on demand. Stop Manta on that machine first; the command asks for confirmation, or pass `--yes`.
+- Each reset moves the replaced files into a new folder under `manta-identity-backups` in the Manta data directory (the five most recent are kept). To undo an unwanted reset, stop Manta and copy the files from that folder back into the data directory.
+
+### Mobile from a headless server
+
+For the Manta mobile app, request a mobile-scoped QR code and link:
+
+```bash
+manta serve --pairing-address 100.64.1.20 --mobile-pairing
+# Linux
+manta-ide serve --pairing-address 100.64.1.20 --mobile-pairing
+```
+
+Without `--pairing-address`, the QR code uses this machine's LAN or Tailscale address, the same one `manta pair --mobile` picks. Pass `--pairing-address` to choose another, such as a reverse proxy URL.
+
+Keep the phone on the same tailnet, open Manta Mobile, choose **Pair**, and scan the terminal QR code or paste the printed link.
+
+### Pair without restarting the server
+
+`manta pair` asks the Manta already running on this machine for a new pairing, so you do not have to stop a service or restart `manta serve`. Run it on the server, as the user Manta runs as:
+
+```bash
+manta pair --mobile --address 100.64.1.20   # QR code and link for Manta Mobile
+manta pair --address 100.64.1.20            # access link for another Manta
+# Linux
+manta-ide pair --mobile --address 100.64.1.20
+```
+
+It works the same against the desktop app, a foreground `manta serve`, or `manta serve service install`. Only the machine's own user can run it; paired clients and phones cannot create pairings.
+
+A browser paired with the server can show the phone QR code itself: turn on **Manta Mobile** in the rail's **Customize** menu and open it. The server advertises the address it listens on, so use `manta pair --mobile --address` when the phone needs a different one.
+
+A server bound to loopback, such as one Manta manages over SSH or `--bind 127.0.0.1`, stays on loopback. Pair a phone with it through Manta Relay: sign the server in with `manta auth login`, then run `manta pair --mobile --relay`. Or pass `--address` for a tunnel that forwards to it.
+
+### A Mac reached only over SSH
+
+On a packaged macOS app, `manta serve` uses the desktop app's server, which needs a desktop login: started from an SSH session with nobody logged in, it aborts at startup. To serve such a Mac, ask for Manta's Node server instead. It has no in-app updater, so update the app yourself (for example with `brew upgrade --cask stablyai/manta/manta`) and restart the server:
+
+```bash
+MANTA_SERVE_RUNTIME=mantad manta serve --pairing-address 100.64.1.20
+```
+
+## Desktop app or `manta serve`?
+
+|               | Desktop app on the server             | `manta serve`                                       |
+| ------------- | ------------------------------------- | -------------------------------------------------- |
+| Best for      | An old laptop, Mac mini, or desktop   | A headless Linux box, VM, or managed service       |
+| Setup         | Settings and buttons                  | Terminal command and service configuration         |
+| Server window | Open                                  | None                                               |
+| Access link   | **Share this computer → Create link** | Printed in the terminal                            |
+| Lifetime      | While the desktop app is running      | While the foreground process or service is running |
+
+## Remote Manta Server or SSH?
+
+Use [SSH worktrees](/docs/ssh) when Manta on your laptop should own the runtime and use another machine only to run selected worktrees and terminals.
+
+Use a Remote Manta Server when the other machine should own the full Manta runtime and preserve shared sessions for desktop, browser, mobile, or automation clients.
+
+If the other machine is a computer you already use with the Manta desktop app, such as a Windows PC or a Mac mini, a Remote Manta Server is usually the simpler choice. It runs as the user already signed in there, so it needs no SSH server and no extra user account. Both options still need a network path between the two computers, such as Tailscale or the same network.
+
+See [Ways to run Manta](/docs/ways-to-run) for the full comparison.
+
+## Troubleshooting
+
+### The server cannot start on a network home directory
+
+Some network filesystems cannot create Unix sockets (`listen ENOTSUP`) or map SQLite shared memory (`SQLITE_IOERR_SHMMAP`). If you see either error at startup, choose a private directory you own on the server's persistent local disk.
+
+If you [installed a service](#manta-serve-as-a-service), it keeps the profile selected at install time. Before changing the path, note your install options and save any custom settings you added to the service unit (such as `MANTA_TERMINAL_MEMORY_MAX`, `MANTA_TERMINAL_MEMORY_SWAP_MAX`, or `MANTA_SERVE_GPU`), because `uninstall` deletes the old unit file and `install` does not copy manual unit edits. Then run `manta-ide serve service uninstall` with the old profile selected; changing the path first would target a different service.
+
+On Linux, substitute your local directory below. For a service, replace the second line with `manta-ide serve service install` and the same options you used before, then reapply your saved unit customizations to the new unit, run `systemctl --user daemon-reload`, and restart the service. [Terminal memory limits](#limit-terminal-memory-on-a-linux-server) apply after the terminal host process restarts too.
+
+```bash
+export MANTA_USER_DATA_PATH=/path/to/local/manta-profile
+manta-ide serve
+```
+
+Use the same setting for subsequent starts and other CLI commands for that profile. An empty directory starts a fresh profile. Your existing settings and pairings stay in the original directory.
+
+If you launch `mantad` directly, set `MANTA_USER_DATA` instead. The CLI's `--data-root` option only selects the directory to check with `--reclaim-stale-lock`.
+
+### The Tailscale address is not listed
+
+On the server, confirm Tailscale is connected, then click the refresh button beside **Address**. Both computers must be signed in to the same tailnet. A Tailscale IPv4 address usually starts with `100.`.
+
+### The server is disconnected
+
+Confirm the server computer is awake, Manta is still running, and Tailscale shows both devices online. Check your tailnet ACLs or grants if one device cannot reach the other.
+
+Update Manta on both computers if the server row reports an incompatible protocol version.
+
+### A Windows server is not reachable
+
+If the client times out and the server is a Windows PC, Windows Defender Firewall may be blocking incoming connections to Manta. On the server, open **Windows Security → Firewall & network protection → Allow an app through firewall** and check that Manta is allowed for the network type the client connects through.
+
+Only allow Manta on networks you trust, such as your home network or your tailnet. Don't mark a public network, such as café or airport Wi-Fi, as **Private**, and don't allow Manta on **Public** networks just to make pairing work: every device on that network could then try to connect to Manta. When the two computers don't share a network you trust, connect them with Tailscale instead. Microsoft's [Windows Firewall overview](https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/) explains network profiles and app rules.
+
+If Manta is already allowed on that network and the client still times out, check for a block rule. A matching block rule overrides an allow rule, and Windows can create one when someone dismisses or cancels the firewall prompt that appears the first time Manta listens for connections. On the server, open **Windows Defender Firewall with Advanced Security → Inbound Rules** and look for an enabled rule whose action is **Block**, whose program is the installed Manta executable, and whose profile includes **Private**. If you find one, ask whoever manages that PC's firewall (you, if you are its administrator) to review that block for the Private profile only. Keep any block that applies to **Public** networks, and leave rules set by your organization unchanged. Don't delete every rule named Manta or turn off the firewall. Microsoft's [Windows Firewall rules](https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/rules) explains how block and allow rules interact.
+
+Keep the Manta desktop app open and the PC awake while you use it as a server. `manta serve service` is not available on Windows yet.
+
+### The access link was shared with the wrong person
+
+On a desktop server, open **Settings → Remote Manta Servers → Share this computer** and click **Revoke** beside the link under **Active links**.
+
+On a headless server (or from an SSH shell on the server as the user running Manta — a paired desktop CLI cannot manage server access through `--environment <server>`), run:
+
+```bash
+manta pair devices --environment local
+manta pair revoke <id> --environment local
+```
+
+The list shows device names, IDs, access type, and timestamps without revealing pairing credentials. Revoking an ID immediately disconnects its active sessions and removes access through links it created. Run `manta pair` (or click **Create link** on desktop) to create a new link for the intended client.
+
+### The server cannot find an agent CLI
+
+Install and authenticate that CLI on the server computer. Remote sessions use the server's `PATH`, home directory, and credentials—not the client's.
+
+### `manta serve` advertises the wrong address
+
+Stop the command and restart it with an address the client can reach:
+
+```bash
+manta serve --pairing-address <reachable-tailscale-ip-or-hostname>
+```
+
+Do not use a wildcard address or `127.0.0.1` for a remote client.
+
+## Next steps
+
+- Compare every run mode in [Ways to run Manta](/docs/ways-to-run).
+- Use [SSH worktrees](/docs/ssh) when the laptop should own the Manta runtime.
+- See the [Manta CLI reference](/docs/cli/reference) for `manta serve` flags and automation commands.

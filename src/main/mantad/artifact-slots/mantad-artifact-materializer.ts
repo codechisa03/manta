@@ -1,0 +1,302 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { chmod, copyFile, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { removeTree } from '../../../shared/file-write/windows-transient-lock-removal'
+import { renameFileWithWindowsRetryAsync } from '../../../shared/file-write/windows-retry-file-operations'
+import { getAppEnvironment } from '../../../shared/app-lifecycle/app-environment'
+import { waitForPromiseWithSignal } from '../../../shared/concurrency/abort-signal-reason'
+import {
+  MANTAD_MOBILE_WEB_DIR,
+  MANTAD_MOBILE_WEB_MANIFEST,
+  MANTAD_NODE_RUNTIME_MARKER_FILENAME,
+  MANTAD_SERVER_TARGET_FILENAME,
+  MANTAD_TEMPLATE_MANIFEST_FILENAME,
+  MANTAD_TEMPLATE_TARGETS_DIR,
+  MANTAD_VERSION_FILENAME,
+  compareCodeUnits,
+  isMantadMobileWebAssetPath
+} from '../../../shared/remote-runtime/mantad-distribution/mantad-artifacts'
+import {
+  pinnedNodeRuntimeAsset,
+  type NodeRuntimeTarget
+} from '../../../shared/node-runtime/node-runtime-pin'
+import { findMantadCachePath } from '../../node-runtime/mantad-cache-path'
+import type { PinnedRuntimeMaterializeOptions } from '../../node-runtime/pinned-runtime-materializer'
+import {
+  readMantadArtifactVerificationRecord,
+  type MantadArtifactVerificationRecord
+} from './mantad-artifact-verification-record'
+import { mantadArtifactSlotName } from './mantad-artifact-slot-name'
+import {
+  recordedSlotFromSignatures,
+  rememberVerification,
+  sameHashes,
+  slotMatchesRecord,
+  verifiedArtifactIdentity,
+  verifyCompleteArtifact
+} from './mantad-artifact-source-verification'
+import {
+  resolveExpectedTemplateSha256,
+  resolveTemplateArtifactSources
+} from './mantad-template-sources'
+import {
+  isStandaloneBunTemplateManifest,
+  MantadTemplateManifestSchema,
+  resolveManifestTarget,
+  type MantadTemplateManifest
+} from './mantad-template-manifest'
+import { MantadArtifactsUnavailableError } from '../diagnostics/mantad-host-unavailable'
+
+type MaterializeOptions = PinnedRuntimeMaterializeOptions & {
+  templateDir?: string
+  cacheRoot?: string
+  /** WSL wake only: trust recorded stat signatures instead of rehashing bytes. */
+  trustVerificationRecord?: boolean
+}
+
+const materializations = new Map<string, Promise<string>>()
+// Retain handed-out slots: concurrent deployments may still be reading them.
+const materializedVersions = new Set<string>()
+// Callers that trust no record on disk (SSH, local serve) remember what this process hashed.
+const processVerificationRecords = new Map<string, MantadArtifactVerificationRecord>()
+
+export function materializedMantadArtifactVersions(): ReadonlySet<string> {
+  return materializedVersions
+}
+
+/** Reference the runtime separately from the verified slot. */
+export async function materializeMantadArtifact(
+  target: NodeRuntimeTarget,
+  options: MaterializeOptions = {}
+): Promise<string> {
+  options.signal?.throwIfAborted()
+  const templateDir = options.templateDir ?? resolveMantadTemplateDir()
+  const cacheRoot =
+    options.cacheRoot ?? join(getAppEnvironment().getPath('userData'), 'mantad-artifacts')
+  const trustVerificationRecord = options.trustVerificationRecord === true
+  // SSH/local callers must not join fills that trust verification records.
+  const key = `${templateDir}\0${cacheRoot}\0${target}\0${trustVerificationRecord}`
+  const existing = materializations.get(key)
+  if (existing) {
+    return waitForPromiseWithSignal(existing, options.signal)
+  }
+  // Cancellation detaches one caller; the bounded cache fill still serves other deployments.
+  const pending = assembleMantadArtifact({
+    templateDir,
+    cacheRoot,
+    target,
+    trustVerificationRecord
+  }).finally(() => materializations.delete(key))
+  materializations.set(key, pending)
+  return waitForPromiseWithSignal(pending, options.signal)
+}
+
+export async function assembleMantadArtifact(args: {
+  templateDir: string
+  cacheRoot: string
+  target: NodeRuntimeTarget
+  manifest?: MantadTemplateManifest
+  now?: () => number
+  /** Disabled for SSH/local serve: no record on disk, only what this process already hashed. */
+  trustVerificationRecord?: boolean
+}): Promise<string> {
+  const trust = args.trustVerificationRecord === true
+  const manifest = args.manifest ?? (await readTemplateManifest(args.templateDir))
+  const mobileWebAssets = templateMobileWebAssets(manifest)
+  const sources = resolveTemplateArtifactSources(
+    args.templateDir,
+    args.target,
+    manifest,
+    mobileWebAssets
+  )
+  const expected = resolveExpectedTemplateSha256(args.target, manifest, mobileWebAssets)
+  const targetRoot = join(args.cacheRoot, args.target)
+  const nowMs = (args.now ?? Date.now)()
+  const record = trust
+    ? await readMantadArtifactVerificationRecord(targetRoot)
+    : (processVerificationRecords.get(targetRoot) ?? null)
+  const identity = await verifiedArtifactIdentity(sources, expected, record, nowMs)
+  const remember = (slot: Parameters<typeof rememberVerification>[3]): Promise<void> =>
+    trust
+      ? rememberVerification(targetRoot, record, identity, slot)
+      : rememberVerification(targetRoot, record, identity, slot, async (root, next) => {
+          processVerificationRecords.set(root, next)
+        })
+  await verifyTemplateMarkers(args.templateDir, args.target, manifest)
+  const { fullVersion, sourceHashes } = identity
+  const recordedSlot =
+    record && record.contentDigest === identity.contentDigest && sameHashes(record, sourceHashes)
+      ? record.slot
+      : null
+  let verifiedSlot: MantadArtifactVerificationRecord['slot'] = null
+  const cached = await findMantadCachePath(
+    (attempt) => join(targetRoot, mantadArtifactSlotName(fullVersion, attempt)),
+    async (path) => {
+      if (await slotMatchesRecord(path, fullVersion, sources, recordedSlot, nowMs)) {
+        verifiedSlot = recordedSlot
+        return true
+      }
+      const signatures = await verifyCompleteArtifact(
+        path,
+        fullVersion,
+        sources,
+        sourceHashes,
+        nowMs
+      )
+      if (!signatures) {
+        return false
+      }
+      verifiedSlot = recordedSlotFromSignatures(path, sources, signatures)
+      return true
+    }
+  )
+  const targetDir = cached.path
+  materializedVersions.add(fullVersion)
+  if (cached.verified) {
+    const now = new Date()
+    await utimes(targetDir, now, now).catch(() => undefined)
+    await remember(verifiedSlot)
+    return targetDir
+  }
+  await mkdir(targetRoot, { recursive: true })
+  const stagingDir = join(targetRoot, `.staging-${process.pid}-${randomUUID()}`)
+  try {
+    for (const source of sources) {
+      const destination = join(stagingDir, source.filename)
+      await mkdir(dirname(destination), { recursive: true })
+      await copyFile(source.path, destination)
+      if (source.executable && !args.target.startsWith('win32-')) {
+        await chmod(destination, 0o755)
+      }
+    }
+    await writeFile(join(stagingDir, MANTAD_VERSION_FILENAME), `${fullVersion}\n`, { mode: 0o600 })
+    const verify = (dir: string) =>
+      verifyCompleteArtifact(dir, fullVersion, sources, sourceHashes, nowMs)
+    if (!(await verify(stagingDir))) {
+      throw new Error('Mantad artifact sources changed while copying')
+    }
+    let firstAttempt = true
+    try {
+      await renameFileWithWindowsRetryAsync(
+        stagingDir,
+        targetDir,
+        async () => {
+          if (firstAttempt) {
+            firstAttempt = false
+            return true
+          }
+          // Another writer may have won or a scanner may have changed staging during backoff.
+          if (await verify(targetDir)) {
+            return false
+          }
+          if (!(await verify(stagingDir))) {
+            throw new Error('Mantad artifact changed before retrying publication')
+          }
+          return true
+        },
+        { attempts: 3 }
+      )
+    } catch (error) {
+      if (!(await verify(targetDir))) {
+        throw new Error(`Mantad artifact cache entry is unavailable or corrupted: ${targetDir}`, {
+          cause: error
+        })
+      }
+    }
+    // Fresh copies are unsettled, so the next launch must hash again.
+    await remember(null)
+    return targetDir
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true }).catch((error: unknown) => {
+      if (process.platform !== 'win32') {
+        throw error
+      }
+      // A locked private copy must not delay or mask a verified competing publication.
+      void removeTree(stagingDir).catch((cause: unknown) =>
+        console.warn('[mantad] Could not remove staging directory', cause)
+      )
+    })
+  }
+}
+
+/** Read asset names from the verified template manifest without extra WSL-wake file reads. */
+function templateMobileWebAssets(manifest: MantadTemplateManifest): string[] {
+  const prefix = `${MANTAD_MOBILE_WEB_DIR}/`
+  const assets = Object.keys(manifest.commonSha256).filter(
+    (filename) => filename.startsWith(prefix) && filename !== MANTAD_MOBILE_WEB_MANIFEST
+  )
+  // Asset names become slot copy destinations; reject paths that escape.
+  const unsafe = assets.find(
+    (filename) => !isMantadMobileWebAssetPath(filename.slice(prefix.length))
+  )
+  if (unsafe) {
+    throw new Error(`Packaged mantad template names an unsafe page asset: ${unsafe}`)
+  }
+  return assets.sort(compareCodeUnits)
+}
+
+async function readTemplateManifest(templateDir: string): Promise<MantadTemplateManifest> {
+  return MantadTemplateManifestSchema.parse(
+    JSON.parse(await readFile(join(templateDir, MANTAD_TEMPLATE_MANIFEST_FILENAME), 'utf8'))
+  )
+}
+
+async function verifyTemplateMarkers(
+  templateDir: string,
+  target: NodeRuntimeTarget,
+  manifest: MantadTemplateManifest
+): Promise<void> {
+  const resolvedTarget = resolveManifestTarget(manifest, target)
+  const targetDir = join(templateDir, MANTAD_TEMPLATE_TARGETS_DIR, resolvedTarget)
+  if (
+    (await readFile(join(targetDir, MANTAD_SERVER_TARGET_FILENAME), 'utf8')).trim() !==
+    resolvedTarget
+  ) {
+    throw new Error(`Packaged mantad template target identity does not match ${resolvedTarget}`)
+  }
+  if (isStandaloneBunTemplateManifest(manifest)) {
+    return
+  }
+  // Match this client’s runtime pin: it is the runtime the client will upload.
+  const runtimeReference = await readFile(
+    join(targetDir, MANTAD_NODE_RUNTIME_MARKER_FILENAME),
+    'utf8'
+  )
+  if (runtimeReference.trim() !== pinnedNodeRuntimeAsset(target).executableSha256) {
+    throw new Error(`Packaged mantad template ${target} does not reference the pinned Node`)
+  }
+}
+
+export function getMantadTemplateCandidates(): string[] {
+  const candidates: string[] = []
+  if (process.env.MANTA_MANTAD_TEMPLATE_PATH) {
+    candidates.push(process.env.MANTA_MANTAD_TEMPLATE_PATH)
+  }
+  if (process.resourcesPath) {
+    candidates.push(join(process.resourcesPath, 'mantad-template'))
+  }
+  const appPath = getAppEnvironment().getAppPath()
+  candidates.push(
+    join(appPath, 'out', 'mantad-template'),
+    join(appPath, 'resources', 'mantad-template')
+  )
+  return [...new Set(candidates)]
+}
+
+export function hasMantadTemplate(): boolean {
+  return getMantadTemplateCandidates().some((candidate) => existsSync(candidate))
+}
+
+function resolveMantadTemplateDir(): string {
+  const found = getMantadTemplateCandidates().find((candidate) => existsSync(candidate))
+  if (!found) {
+    throw new MantadArtifactsUnavailableError('The packaged mantad deployment template is missing')
+  }
+  return found
+}
+
+export function resetMantadArtifactMaterializationsForTests(): void {
+  materializations.clear()
+  processVerificationRecords.clear()
+}

@@ -1,0 +1,14 @@
+{
+  "title": "The Manta Model",
+  "defaultOpen": true,
+  "pages": [
+    "worktrees",
+    "multi-repo-projects",
+    "manta-yaml",
+    "secrets-and-environment",
+    "tabs-panes-splits",
+    "agents-sessions",
+    "session-restore",
+    "quick-open"
+  ]
+}

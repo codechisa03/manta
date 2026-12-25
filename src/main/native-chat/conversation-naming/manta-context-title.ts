@@ -1,0 +1,25 @@
+import {
+  CONTINUE_OPENING,
+  NEXT_MESSAGE_OPENING
+} from '#shared/agent-session/conversation-context/agent-session-continuation-source-title'
+
+/** How the text Manta puts ahead of a person's words can open. */
+const MANTA_CONTEXT_OPENINGS = [
+  '[Manta: ',
+  '[Manta rules update: ',
+  '[Manta sent this ',
+  '[Your MEMORY.md changed outside this chat',
+  '[Your memory/ topic files changed outside this chat',
+  '[Your SOUL.md was updated;',
+  '[The skills from your linked projects',
+  '[You have no skills from linked projects now',
+  '<manta_context>',
+  '<manta-first-run>',
+  CONTINUE_OPENING,
+  NEXT_MESSAGE_OPENING
+]
+
+/** Some agents title a chat with the start of its first prompt, which is Manta's context when any rode ahead. */
+export function isMantaContextTitle(title: string): boolean {
+  return MANTA_CONTEXT_OPENINGS.some((opening) => title.startsWith(opening))
+}

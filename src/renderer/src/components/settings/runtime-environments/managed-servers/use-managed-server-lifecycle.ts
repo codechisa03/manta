@@ -1,0 +1,219 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { toast } from 'sonner'
+import {
+  mantadUpdateAnywayConfirmation,
+  mantadUpdateConsent,
+  readMantadUpdateConsent,
+  MANTAD_RECOVERY_CHANGED_STATE_CODE,
+  type MantadManagedPastLiveTerminals,
+  type MantadManagedRuntimeStatus
+} from '../../../../../../shared/remote-runtime/mantad-lifecycle/mantad-managed-runtime'
+import type { PublicKnownRuntimeEnvironment } from '../../../../../../shared/remote-runtime/host-catalog/runtime-environments'
+import type { ManagedMantadPreloadApi } from '../../../../../../preload/api/runtime/managed-mantad-api'
+import { useMountedRef } from '@/hooks/useMountedRef'
+import { managedServerOutcomeLabel } from './managed-server-copy'
+import { readIpcErrorDetail } from '@/runtime/errors/ipc-error'
+import { useAppStoreKey } from '@/store/use-app-store-keys'
+
+/** Update anyway's consent plus the counted terminals its strip names. */
+type HeldUpdate = MantadManagedPastLiveTerminals & { liveTerminals?: number }
+
+export type ManagedServerAction =
+  | 'update'
+  | 'forceUpdate'
+  | 'rollback'
+  | 'recover'
+  | 'restoreSnapshot'
+  | 'stop'
+  | 'cancelStop'
+  | 'forget'
+
+export type ManagedServerLifecycle = {
+  status: MantadManagedRuntimeStatus | null
+  statusError: string | null
+  recovery: MantadManagedRuntimeStatus['recovery']
+  busy: ManagedServerAction | 'status' | null
+  confirmingStop: boolean
+  confirmingForget: boolean
+  confirmingRestore: boolean
+  /** The warning and the incumbent version the operator is confirming. */
+  confirmingForceUpdate: HeldUpdate | null
+  setConfirmingForceUpdate: (value: HeldUpdate | null) => void
+  setConfirmingStop: (value: boolean) => void
+  setConfirmingForget: (value: boolean) => void
+  setConfirmingRestore: (value: boolean) => void
+  loadStatus: () => Promise<void>
+  run: (action: ManagedServerAction) => Promise<void>
+}
+
+function outcomeMessage(result: Parameters<typeof managedServerOutcomeLabel>[0]): string | null {
+  return result.outcome === 'deferred' ||
+    result.outcome === 'refused' ||
+    result.outcome === 'failed'
+    ? managedServerOutcomeLabel(result)
+    : null
+}
+
+export function useManagedServerLifecycle({
+  api,
+  environment,
+  onChanged
+}: {
+  api: ManagedMantadPreloadApi
+  environment: Pick<PublicKnownRuntimeEnvironment, 'id'>
+  onChanged: () => void
+}): ManagedServerLifecycle {
+  const mountedRef = useMountedRef()
+  const [status, setStatus] = useState<MantadManagedRuntimeStatus | null>(null)
+  const [statusError, setStatusError] = useState<string | null>(null)
+  const [busy, setBusy] = useState<ManagedServerAction | 'status' | null>(null)
+  const [confirmingStop, setStopConfirmation] = useState(false)
+  const [confirmingForget, setForgetConfirmation] = useState(false)
+  const [confirmingRestore, setRestoreConfirmation] = useState(false)
+  const [forceUpdateRequest, setForceUpdateRequest] = useState<HeldUpdate | null>(null)
+  // Why one choke point: the row shows one confirmation, so opening any closes the rest.
+  const openConfirmation = (
+    open: 'stop' | 'forget' | 'restore' | 'forceUpdate' | null,
+    forceUpdate: HeldUpdate | null = null
+  ): void => {
+    setStopConfirmation(open === 'stop')
+    setForgetConfirmation(open === 'forget')
+    setRestoreConfirmation(open === 'restore')
+    setForceUpdateRequest(open === 'forceUpdate' ? forceUpdate : null)
+  }
+  const setConfirmingStop = (value: boolean): void => openConfirmation(value ? 'stop' : null)
+  const setConfirmingForget = (value: boolean): void => openConfirmation(value ? 'forget' : null)
+  const setConfirmingRestore = (value: boolean): void => openConfirmation(value ? 'restore' : null)
+  const setConfirmingForceUpdate = (value: HeldUpdate | null): void =>
+    openConfirmation(value ? 'forceUpdate' : null, value)
+  // Why derived: another desktop's activation, a stop or a migration voids the confirmation.
+  const confirmingForceUpdate =
+    forceUpdateRequest &&
+    status &&
+    status.activeVersion === forceUpdateRequest.incumbentVersion &&
+    !status.recovery &&
+    !status.migration
+      ? forceUpdateRequest
+      : null
+
+  const loadStatus = useCallback(async () => {
+    setBusy('status')
+    try {
+      const next = await api.getStatus({ selector: environment.id })
+      if (mountedRef.current) {
+        setStatus(next)
+        setStatusError(null)
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setStatusError(readIpcErrorDetail(error) ?? String(error))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusy(null)
+      }
+    }
+  }, [api, environment.id, mountedRef])
+
+  // A dialog update attempt lands in the store; reload once it settles, whether updated, already current or held.
+  const dialogAttemptRunning = useAppStoreKey(
+    'remoteServerUpdates',
+    (entries) => entries.get(environment.id)?.phase === 'restarting'
+  )
+  const wasDialogAttemptRunning = useRef(dialogAttemptRunning)
+  useEffect(() => {
+    void loadStatus()
+  }, [loadStatus])
+  useEffect(() => {
+    if (!dialogAttemptRunning && wasDialogAttemptRunning.current) {
+      void loadStatus()
+    }
+    wasDialogAttemptRunning.current = dialogAttemptRunning
+  }, [loadStatus, dialogAttemptRunning])
+
+  const run = async (action: ManagedServerAction): Promise<void> => {
+    const pastLiveTerminals = action === 'forceUpdate' ? confirmingForceUpdate : null
+    if (action === 'forceUpdate' && !pastLiveTerminals) {
+      return
+    }
+    // The build the operator saw running; Update anyway is refused if the host moved past it.
+    const incumbentVersion = status?.activeVersion ?? null
+    setBusy(action)
+    try {
+      const selector = { selector: environment.id }
+      const result =
+        action === 'update' || action === 'forceUpdate'
+          ? await api.update(
+              pastLiveTerminals
+                ? {
+                    ...selector,
+                    pastLiveTerminals: readMantadUpdateConsent(pastLiveTerminals)
+                  }
+                : selector
+            )
+          : action === 'rollback'
+            ? await api.rollback(selector)
+            : action === 'recover' || action === 'restoreSnapshot'
+              ? await api.recover({
+                  ...selector,
+                  acceptChangedState: action === 'restoreSnapshot'
+                })
+              : action === 'stop'
+                ? await api.stop(selector)
+                : action === 'forget'
+                  ? await api.forget(selector)
+                  : await api.cancelStop(selector)
+      const forceable = action === 'update' ? mantadUpdateAnywayConfirmation(result) : null
+      const message = forceable ? null : outcomeMessage(result)
+      if (mountedRef.current) {
+        if (forceable) {
+          setConfirmingForceUpdate({
+            ...mantadUpdateConsent(incumbentVersion, forceable),
+            ...(forceable === 'counted' && 'liveTerminals' in result
+              ? { liveTerminals: result.liveTerminals }
+              : {})
+          })
+        } else if (action === 'update' || action === 'forceUpdate') {
+          setConfirmingForceUpdate(null)
+        }
+      }
+      if (message) {
+        toast.message(message)
+      }
+      if (
+        mountedRef.current &&
+        action === 'recover' &&
+        result.outcome === 'refused' &&
+        'code' in result &&
+        result.code === MANTAD_RECOVERY_CHANGED_STATE_CODE
+      ) {
+        setConfirmingRestore(true)
+      }
+      onChanged()
+    } catch (error) {
+      toast.error(readIpcErrorDetail(error) ?? String(error))
+    } finally {
+      if (mountedRef.current) {
+        setBusy(null)
+      }
+      void loadStatus()
+    }
+  }
+
+  return {
+    status,
+    statusError,
+    recovery: status?.recovery ?? null,
+    busy,
+    confirmingStop,
+    confirmingForget,
+    confirmingRestore,
+    confirmingForceUpdate,
+    setConfirmingForceUpdate,
+    setConfirmingStop,
+    setConfirmingForget,
+    setConfirmingRestore,
+    loadStatus,
+    run
+  }
+}

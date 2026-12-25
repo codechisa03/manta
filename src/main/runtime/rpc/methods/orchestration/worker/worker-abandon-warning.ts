@@ -1,0 +1,24 @@
+import { parseMantaSessionAddress } from '../../../../../../shared/agent-session/identity/manta-session-address'
+import { isStructuredWorkerHandle } from '../../../../../../shared/orchestration/workers/structured-worker-handle'
+
+/** Abandon closes nothing, and afterwards no orchestration verb will: name the command that does. */
+export function workerAbandonWarning(args: {
+  dispatchId: string
+  agentHandle: string | null
+  /** The paired server the terminal is on, as the reader's CLI names it. */
+  environment?: string
+}): string {
+  const { dispatchId, agentHandle, environment } = args
+  const isChat = isStructuredWorkerHandle(agentHandle) || parseMantaSessionAddress(agentHandle)
+  const server = environment ? ` --environment ${environment}` : ''
+  const stop = isChat
+    ? 'stop it from its chat in Manta'
+    : agentHandle
+      ? `run \`manta terminal close --terminal ${agentHandle}${server}\``
+      : 'close its terminal in Manta'
+  return (
+    'Abandoning did not stop the agent: it may still be running and changing files in its workspace. ' +
+    `Check it with \`manta orchestration worker-read --dispatch ${dispatchId}\`; to stop it, ${stop}. ` +
+    'worker-stop cannot stop it any more; to cancel a live worker, run worker-stop instead of worker-abandon.'
+  )
+}

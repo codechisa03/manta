@@ -1,0 +1,9 @@
+{
+  "platforms": ["ios", "android"],
+  "ios": {
+    "modules": ["MantaMobileWebShellModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.mantamobilewebshell.MantaMobileWebShellModule"]
+  }
+}

@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'vitest'
+import { MANTAD_PROFILE_PREFLIGHT_FLAG } from '../../../shared/remote-runtime/mantad-distribution/mantad-profile-preflight'
+import {
+  MANTAD_COMPLETE_MANAGED_STOP_FLAG,
+  MANTAD_MANAGED_STOP_REQUEST_FILE_FLAG
+} from '../../../shared/remote-runtime/mantad-lifecycle/mantad-stop-request'
+import {
+  MANTAD_WINDOWS_ENTRY_MARKER,
+  MANTAD_WINDOWS_RUNTIME_MARKER
+} from '../host-state/mantad-windows-host-script'
+import { getRemoteHostPlatform } from '../../ssh/remote-host/ssh-remote-platform'
+import {
+  readWindowsMantadSlotEntry,
+  readWindowsMantadSlotRuntime,
+  windowsMantadLaunchCommand
+} from './mantad-remote-launch-windows'
+import {
+  MantadWindowsCommandLineError,
+  mantadWindowsNodeCommandLine,
+  mantadWindowsPinnedNodePath,
+  mantadWindowsSlotOpCommand
+} from './mantad-remote-windows-node'
+
+const WINDOWS_HOST = getRemoteHostPlatform('win32-x64')
+const BASE_DIR = 'C:/Users/alice/.manta-remote'
+const SLOT_DIR = `${BASE_DIR}/mantad-0.1.0+deadbeef`
+
+function slotRuntimeOutput(runtime: string, entry?: string): string {
+  const lines = [`${MANTAD_WINDOWS_RUNTIME_MARKER} ${Buffer.from(runtime).toString('base64')}`]
+  if (entry !== undefined) {
+    lines.push(`${MANTAD_WINDOWS_ENTRY_MARKER} ${Buffer.from(entry).toString('base64')}`)
+  }
+  return `${lines.join('\r\n')}\r\n`
+}
+
+describe('mantadWindowsNodeCommandLine', () => {
+  it('normalizes bare drive executables and backslashed slot paths across host-op, preflight, launch, and stop shapes', () => {
+    const hostOp = mantadWindowsSlotOpCommand(WINDOWS_HOST, SLOT_DIR, 'slot-runtime', [
+      'C:\\Users\\alice\\.manta-remote\\mantad-0.1.0+deadbeef'
+    ])
+    expect(hostOp).not.toContain('\\')
+    expect(hostOp).not.toContain('powershell.exe')
+    expect(hostOp).toContain(`${mantadWindowsPinnedNodePath(WINDOWS_HOST, BASE_DIR)} `)
+
+    const nodeSlotAnswer = slotRuntimeOutput(
+      'C:\\Users\\alice\\.manta-remote\\runtimes\\node-abc\\node.exe',
+      'C:\\Users\\alice\\.manta-remote\\mantad-0.1.0+deadbeef\\mantad-server.js'
+    )
+    const runtime = readWindowsMantadSlotRuntime(nodeSlotAnswer)
+    const entry = readWindowsMantadSlotEntry(nodeSlotAnswer, WINDOWS_HOST, SLOT_DIR)
+    const preflight = mantadWindowsNodeCommandLine(runtime, [
+      entry,
+      MANTAD_PROFILE_PREFLIGHT_FLAG,
+      '1234-nonce',
+      'C:\\Users\\alice\\.manta'
+    ])
+    expect(preflight).toBe(
+      'C:/Users/alice/.manta-remote/runtimes/node-abc/node.exe ' +
+        'C:/Users/alice/.manta-remote/mantad-0.1.0+deadbeef/mantad-server.js ' +
+        `${MANTAD_PROFILE_PREFLIGHT_FLAG} "1234-nonce" C:/Users/alice/.manta`
+    )
+
+    // Older host scripts omit the entry marker and fall back to mantad.js.
+    const legacyAnswer = slotRuntimeOutput(
+      'C:\\Users\\alice\\.manta-remote\\runtimes\\node-abc\\node.exe'
+    )
+    const legacyEntry = readWindowsMantadSlotEntry(legacyAnswer, WINDOWS_HOST, SLOT_DIR)
+    const legacyPreflight = mantadWindowsNodeCommandLine(readWindowsMantadSlotRuntime(legacyAnswer), [
+      legacyEntry,
+      MANTAD_PROFILE_PREFLIGHT_FLAG,
+      '1234-nonce'
+    ])
+    expect(legacyPreflight).toBe(
+      'C:/Users/alice/.manta-remote/runtimes/node-abc/node.exe ' +
+        'C:/Users/alice/.manta-remote/mantad-0.1.0+deadbeef/mantad.js ' +
+        `${MANTAD_PROFILE_PREFLIGHT_FLAG} "1234-nonce"`
+    )
+
+    // Ordinary bare Node stays bare even with spaced argv (no extra PowerShell spawn).
+    const launch = windowsMantadLaunchCommand(
+      WINDOWS_HOST,
+      {
+        remoteInstallDir: SLOT_DIR,
+        nodePath: runtime,
+        fullVersion: '0.1.0+deadbeef',
+        userDataDir: 'C:/Users/Alice Smith/.manta',
+        bindHost: '127.0.0.1',
+        port: 4567,
+        activationRoot: BASE_DIR
+      },
+      runtime,
+      entry
+    )
+    expect(launch).not.toContain('\\')
+    expect(launch).not.toContain('powershell.exe')
+    expect(launch).toContain(
+      'C:/Users/alice/.manta-remote/runtimes/node-abc/node.exe ' +
+        'C:/Users/alice/.manta-remote/mantad-0.1.0+deadbeef/mantad-server.js '
+    )
+    expect(launch).toContain('"MANTA_USER_DATA=C:/Users/Alice Smith/.manta"')
+
+    const stop = mantadWindowsNodeCommandLine(runtime, [
+      entry,
+      MANTAD_COMPLETE_MANAGED_STOP_FLAG,
+      MANTAD_MANAGED_STOP_REQUEST_FILE_FLAG,
+      'C:\\Users\\alice\\.manta-remote\\mantad-0.1.0+deadbeef\\.mantad-stop-command-1.json'
+    ])
+    expect(stop).toBe(
+      'C:/Users/alice/.manta-remote/runtimes/node-abc/node.exe ' +
+        'C:/Users/alice/.manta-remote/mantad-0.1.0+deadbeef/mantad-server.js ' +
+        `${MANTAD_COMPLETE_MANAGED_STOP_FLAG} ${MANTAD_MANAGED_STOP_REQUEST_FILE_FLAG} ` +
+        'C:/Users/alice/.manta-remote/mantad-0.1.0+deadbeef/.mantad-stop-command-1.json'
+    )
+  })
+
+  it('keeps spaced, apostrophe, UNC, and standalone executables on the compact PowerShell wrapper', () => {
+    const spaced = mantadWindowsNodeCommandLine('C:\\Users\\Alice Smith\\.manta-remote\\node.exe', [
+      'C:\\Users\\Alice Smith\\.manta-remote\\mantad.js',
+      '--flag'
+    ])
+    expect(spaced).toBe(
+      'powershell.exe -NoProfile -NonInteractive -Command ' +
+        `"& 'C:/Users/Alice Smith/.manta-remote/node.exe' 'C:/Users/Alice Smith/.manta-remote/mantad.js' '--flag'"`
+    )
+    expect(spaced).not.toContain('-EncodedCommand')
+
+    const apostrophe = mantadWindowsNodeCommandLine("C:\\Users\\Ann O'Lee\\.manta-remote\\node.exe", [
+      "C:\\Users\\Ann O'Lee\\.manta-remote\\mantad.js",
+      "Ann O'Lee"
+    ])
+    expect(apostrophe).toBe(
+      'powershell.exe -NoProfile -NonInteractive -Command ' +
+        `"& 'C:/Users/Ann O''Lee/.manta-remote/node.exe' 'C:/Users/Ann O''Lee/.manta-remote/mantad.js' 'Ann O''Lee'"`
+    )
+
+    const unc = mantadWindowsNodeCommandLine('\\\\fileserver\\share\\.manta-remote\\node.exe', [
+      '\\\\fileserver\\share\\.manta-remote\\mantad.js',
+      '\\\\fileserver\\share',
+      'C:\\'
+    ])
+    expect(unc).toBe(
+      'powershell.exe -NoProfile -NonInteractive -Command ' +
+        `"& '//fileserver/share/.manta-remote/node.exe' '//fileserver/share/.manta-remote/mantad.js' '//fileserver/share' 'C:/'"`
+    )
+
+    // Standalone slot-runtime carries an empty entry and scrubs Bun env vars case-insensitively.
+    const standaloneAnswer = slotRuntimeOutput(
+      'C:\\Users\\alice\\.manta-remote\\mantad-0.1.0+deadbeef\\MANTAD.EXE',
+      ''
+    )
+    const standaloneRuntime = readWindowsMantadSlotRuntime(standaloneAnswer)
+    const standaloneEntry = readWindowsMantadSlotEntry(standaloneAnswer, WINDOWS_HOST, SLOT_DIR)
+    expect(standaloneEntry).toBe('')
+    const standalone = mantadWindowsNodeCommandLine(standaloneRuntime, [
+      ...(standaloneEntry ? [standaloneEntry] : []),
+      MANTAD_PROFILE_PREFLIGHT_FLAG,
+      '1234-nonce'
+    ])
+    expect(standalone).toBe(
+      'powershell.exe -NoProfile -NonInteractive -Command ' +
+        `"Remove-Item Env:BUN_BE_BUN,Env:BUN_OPTIONS -ErrorAction SilentlyContinue; & 'C:/Users/alice/.manta-remote/mantad-0.1.0+deadbeef/MANTAD.EXE' '${MANTAD_PROFILE_PREFLIGHT_FLAG}' '1234-nonce'"`
+    )
+    const uncStandalone = mantadWindowsNodeCommandLine(
+      '\\\\fileserver\\share\\mantad-0.1.0\\mantad.exe',
+      ['--version']
+    )
+    expect(uncStandalone).toBe(
+      'powershell.exe -NoProfile -NonInteractive -Command ' +
+        `"Remove-Item Env:BUN_BE_BUN,Env:BUN_OPTIONS -ErrorAction SilentlyContinue; & '//fileserver/share/mantad-0.1.0/mantad.exe' '--version'"`
+    )
+    expect(standalone).not.toContain('-EncodedCommand')
+  })
+
+  it('avoids rewriting non-path backslashes or non-UNC prefixes and rejects unsupported or NUL inputs', () => {
+    // Guards WINDOWS_PATH_ARGUMENT against misclassifying device prefixes or shareless `\\server`
+    // as UNC shares (no managed-server caller passes those forms, and we omit `-EncodedCommand`
+    // fallbacks so long launch commands stay within the 8,000-char Windows command-line budget).
+    const literal = mantadWindowsNodeCommandLine('C:\\Users\\alice\\node.exe', [
+      'foo\\bar',
+      '--flag=a\\b',
+      'C:relative\\path',
+      '\\\\?\\C:\\raw',
+      '\\\\server'
+    ])
+    expect(literal).toBe(
+      'C:/Users/alice/node.exe "foo\\bar" "--flag=a\\b" "C:relative\\path" "\\\\?\\C:\\raw" "\\\\server"'
+    )
+
+    const rejectedCases: [string, string[]][] = [
+      ['', ['--flag']],
+      ['C:\\Users\\alice\\node.exe\0', ['--flag']],
+      ['C:\\Users\\alice\\node.exe', ['arg\0null']],
+      ['C:\\Users\\alice\\node.exe', ['C:\\Users\\alice\\file\0name']],
+      ['C:\\Users\\alice\\node.exe', ['']],
+      ['C:\\Users\\alice\\node.exe', ['trailing\\']],
+      ['C:\\Users\\alice\\node.exe', ['%TEMP%']],
+      ['C:\\Users\\alice\\node.exe', ['$HOME']],
+      ['C:\\Users\\alice\\node.exe', ['a"b']],
+      ['C:\\Users\\alice\\node.exe', ['a`b']],
+      ['C:\\Users\\alice\\node.exe', ['a\nb']],
+      ['C:\\Users\\$alice\\node.exe', ['--flag']]
+    ]
+    for (const [executable, args] of rejectedCases) {
+      expect(() => mantadWindowsNodeCommandLine(executable, args)).toThrow(
+        MantadWindowsCommandLineError
+      )
+    }
+  })
+})
